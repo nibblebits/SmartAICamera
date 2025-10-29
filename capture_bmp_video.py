@@ -9,7 +9,9 @@ Requirements:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as dt
+import math
 import os
 import threading
 import time
@@ -32,6 +34,95 @@ try:  # Prefer python-dotenv for local development, but fall back gracefully.
     from dotenv import load_dotenv  # type: ignore
 except ImportError:  # python-dotenv is optional; skip .env loading if unavailable.
     load_dotenv = None  # type: ignore
+
+
+RULES: List[str] = [
+    "If he's not wearing a shirt tell him to wear one.",
+    "Microphones are prohibited"
+]
+
+
+def _read_int_env(name: str, default: int) -> int:
+    """Return an integer environment override or the provided default."""
+    value = os.getenv(name)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        print(f"Invalid value for {name!r}: {value!r}; using default {default}.")
+        return default
+
+
+MAX_PENDING_VIDEOS = max(0, _read_int_env("SMART_AI_MAX_PENDING_VIDEOS", 5))
+MAX_CAPTURE_SKIP_FACTOR = max(1, _read_int_env("SMART_AI_MAX_CAPTURE_SKIP_FACTOR", 4))
+BACKLOG_SKIP_THRESHOLD = max(1, _read_int_env("SMART_AI_BACKLOG_SKIP_THRESHOLD", 2))
+MAX_GEMINI_THREADS = max(1, _read_int_env("SMART_AI_MAX_GEMINI_THREADS", 2))
+
+
+def _queue_size(queue: Queue) -> int:
+    """Best-effort retrieval of the queue size for backlog-aware throttling."""
+    try:
+        return queue.qsize()
+    except NotImplementedError:
+        return 0
+
+
+def _cleanup_capture_file(path: Path) -> None:
+    """Delete a capture file and prune its directory when it becomes empty."""
+    try:
+        if path.exists():
+            path.unlink()
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+    except Exception as exc:
+        print(f"Failed to remove stale capture {path}: {exc}")
+
+
+def _trim_backlog(queue: Queue, max_pending: int) -> int:
+    """Trim oldest queued captures when the backlog exceeds the limit."""
+    if max_pending <= 0:
+        return 0
+
+    dropped = 0
+    while _queue_size(queue) >= max_pending:
+        try:
+            stale_item = queue.get_nowait()
+        except Empty:
+            break
+
+        stale_path = Path(stale_item)
+        print(f"Dropping stale capture {stale_path} to reduce backlog.")
+        _cleanup_capture_file(stale_path)
+        dropped += 1
+        try:
+            queue.task_done()
+        except ValueError:
+            # Nothing to reconcile if the queue already considered the task done.
+            pass
+
+    return dropped
+
+
+def _compute_skip_factor(backlog: int) -> int:
+    """Determine how aggressively to skip frames based on queue backlog."""
+    if backlog < BACKLOG_SKIP_THRESHOLD:
+        return 1
+
+    factor = 2 ** (backlog - BACKLOG_SKIP_THRESHOLD + 1)
+    return min(max(1, factor), MAX_CAPTURE_SKIP_FACTOR)
+
+
+def format_rules_for_prompt(rules: List[str]) -> str:
+    """Return numbered rules for prompt composition."""
+    if not rules:
+        return "- None"
+    lines = []
+    for index, rule in enumerate(rules, start=1):
+        lines.append(f"{index}. {rule}")
+    return "\n".join(lines)
 
 
 def fetch_bmp_frame(url: str, timeout: float) -> np.ndarray:
@@ -115,11 +206,28 @@ def capture_worker(
 ) -> None:
     """Continuously capture videos and enqueue them for downstream processing."""
     while not stop_event.is_set():
+        backlog = _queue_size(video_queue)
+        trimmed = _trim_backlog(video_queue, MAX_PENDING_VIDEOS)
+        if trimmed:
+            backlog = _queue_size(video_queue)
+
+        skip_factor = _compute_skip_factor(backlog)
+        effective_frame_count = frame_count
+        effective_interval = interval
+        if skip_factor > 1:
+            effective_frame_count = max(1, math.ceil(frame_count / skip_factor))
+            effective_interval = interval * skip_factor
+            print(
+                "Backlog detected "
+                f"({backlog} pending). Skipping frames with factor {skip_factor}; "
+                f"capturing {effective_frame_count} frames every {effective_interval:.2f}s."
+            )
+
         try:
             video_path = capture_video_once(
                 url,
-                frame_count,
-                interval,
+                effective_frame_count,
+                effective_interval,
                 timeout,
                 output_root,
                 filename,
@@ -151,6 +259,67 @@ def process_video_with_google(video_path: Path, prompt: str, model_name: str) ->
         handle_actions_with_google(explanation, model_name)
     except Exception as exc:
         print(f"Failed to process actions with Google AI: {exc}")
+
+
+_TEXT_TO_SPEECH_LOCK = threading.Lock()
+
+
+def speak_text(message: str, voice: Optional[str] = None, rate: Optional[int] = None) -> Dict[str, object]:
+    """Render speech for the supplied text using the local TTS engine."""
+    text = str(message or "").strip()
+    if not text:
+        raise ValueError("'message' must be a non-empty string.")
+
+    try:
+        import pyttsx3
+    except ImportError as exc:
+        raise RuntimeError("pyttsx3 is not installed. Install it with 'pip install pyttsx3'.") from exc
+
+    with _TEXT_TO_SPEECH_LOCK:
+        try:
+            engine = pyttsx3.init()
+        except Exception as exc:
+            raise RuntimeError(f"Failed to initialize the text-to-speech engine: {exc}") from exc
+
+        available_voices = engine.getProperty("voices") or []
+        selected_voice = None
+        if voice:
+            requested_voice = str(voice).strip().lower()
+            for candidate in available_voices:
+                candidate_id = str(getattr(candidate, "id", "")).lower()
+                candidate_name = str(getattr(candidate, "name", "")).lower()
+                if requested_voice in {candidate_id, candidate_name}:
+                    engine.setProperty("voice", getattr(candidate, "id", ""))
+                    selected_voice = getattr(candidate, "name", candidate_id)
+                    break
+            else:
+                names = ", ".join(str(getattr(v, "name", getattr(v, "id", ""))) for v in available_voices)
+                raise ValueError(f"Voice '{voice}' is not available. Known voices: {names or 'none detected'}.")
+        else:
+            current_voice_id = engine.getProperty("voice")
+            for candidate in available_voices:
+                if getattr(candidate, "id", None) == current_voice_id:
+                    selected_voice = str(getattr(candidate, "name", current_voice_id))
+                    break
+            if selected_voice is None:
+                selected_voice = str(current_voice_id) if current_voice_id else "default"
+
+        if rate is not None:
+            try:
+                engine.setProperty("rate", int(rate))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Rate must be an integer value.") from exc
+
+        engine.say(text)
+        engine.runAndWait()
+        final_rate = int(engine.getProperty("rate"))
+        engine.stop()
+
+    return {
+        "spoken_text": text,
+        "voice": selected_voice,
+        "rate": final_rate,
+    }
 
 
 
@@ -277,12 +446,15 @@ def handle_actions_with_google(explanation: str, model_name: str) -> None:
     initialize_actions_db()
     response_record = create_response(explanation)
     existing_actions = list_actions()
+    rules_text = format_rules_for_prompt(RULES)
 
     prompt_header = (
         "You should create or associate actions based on what is explained in the input text, "
         "these are the existing actions:\n"
         f"{format_existing_actions(existing_actions)}\n"
-        "Or create your own if you cannot find an appropiate action to use."
+        "Or create your own if you cannot find an appropiate action to use.\n"
+        "\nFollow these rules when deciding how to respond:\n"
+        f"{rules_text}"
     )
     user_message = f"{prompt_header}\n\n---\n\nExplanation:\n{explanation.strip()}"
 
@@ -321,6 +493,28 @@ def handle_actions_with_google(explanation: str, model_name: str) -> None:
                         "required": ["id"],
                     },
                 },
+                {
+                    "name": "speak_text",
+                    "description": "Use the local text-to-speech engine to deliver spoken feedback.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "message": {
+                                "type": "STRING",
+                                "description": "Text that should be spoken aloud.",
+                            },
+                            "voice": {
+                                "type": "STRING",
+                                "description": "Optional voice identifier or name to use.",
+                            },
+                            "rate": {
+                                "type": "INTEGER",
+                                "description": "Optional speech rate for the voice engine.",
+                            },
+                        },
+                        "required": ["message"],
+                    },
+                },
             ]
         }
     ]
@@ -341,35 +535,56 @@ def handle_actions_with_google(explanation: str, model_name: str) -> None:
             break
 
         for name, arguments in calls:
-            try:
-                result = record_tool_result((name, arguments), response_id=response_record.response_id)
-                payload = {
-                    "status": "success",
-                    "action": {
-                        "id": result.action_id,
-                        "title": result.title,
-                        "count": result.count,
-                    },
-                    "response": {
-                        "id": response_record.response_id,
-                    },
-                }
-                if name == "create_action":
-                    print(
-                        f"Created new action '{result.title}' ({result.action_id}) "
-                        f"and associated it with response {response_record.response_id}."
+            if name == "speak_text":
+                try:
+                    speech_result = speak_text(
+                        message=arguments.get("message", ""),
+                        voice=arguments.get("voice"),
+                        rate=arguments.get("rate"),
                     )
-                else:
-                    print(
-                        f"Associated response {response_record.response_id} with action "
-                        f"'{result.title}' ({result.action_id}); new count: {result.count}."
-                    )
-            except Exception as exc:  # Capture DB validation feedback for Gemini.
-                payload = {
-                    "status": "error",
-                    "message": str(exc),
-                }
-                print(f"Failed to process tool '{name}': {exc}")
+                    payload = {
+                        "status": "success",
+                        "spoken_text": speech_result["spoken_text"],
+                        "voice": speech_result["voice"],
+                        "rate": speech_result["rate"],
+                    }
+                    print(f"Spoke via TTS: {speech_result['spoken_text']}")
+                except Exception as exc:
+                    payload = {
+                        "status": "error",
+                        "message": str(exc),
+                    }
+                    print(f"Failed to process tool '{name}': {exc}")
+            else:
+                try:
+                    result = record_tool_result((name, arguments), response_id=response_record.response_id)
+                    payload = {
+                        "status": "success",
+                        "action": {
+                            "id": result.action_id,
+                            "title": result.title,
+                            "count": result.count,
+                        },
+                        "response": {
+                            "id": response_record.response_id,
+                        },
+                    }
+                    if name == "create_action":
+                        print(
+                            f"Created new action '{result.title}' ({result.action_id}) "
+                            f"and associated it with response {response_record.response_id}."
+                        )
+                    else:
+                        print(
+                            f"Associated response {response_record.response_id} with action "
+                            f"'{result.title}' ({result.action_id}); new count: {result.count}."
+                        )
+                except Exception as exc:  # Capture DB validation feedback for Gemini.
+                    payload = {
+                        "status": "error",
+                        "message": str(exc),
+                    }
+                    print(f"Failed to process tool '{name}': {exc}")
 
             tool_response = {
                 "role": "tool",
@@ -478,8 +693,38 @@ def main() -> None:
 
     print("Started continuous capture. Press Ctrl+C to stop.")
 
+    executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+    pending_results: List[Tuple[concurrent.futures.Future, Path]] = []
+
+    def _handle_completed(done: set) -> None:
+        if not done:
+            return
+        for finished in done:
+            for index, (future, path) in enumerate(list(pending_results)):
+                if future is finished:
+                    pending_results.pop(index)
+                    try:
+                        finished.result()
+                    except Exception as exc:
+                        print(f"Gemini processing failed for {path}: {exc}")
+                    finally:
+                        video_queue.task_done()
+                    break
+
+    def _wait_for_pending(return_when, timeout: Optional[float] = None) -> None:
+        if not pending_results:
+            return
+        futures_only = [future for future, _ in pending_results]
+        done, _ = concurrent.futures.wait(
+            futures_only,
+            timeout=timeout,
+            return_when=return_when,
+        )
+        _handle_completed(done)
+
     try:
         while True:
+            _wait_for_pending(concurrent.futures.FIRST_COMPLETED, timeout=0.0)
             try:
                 video_path = video_queue.get(timeout=1.0)
             except Empty:
@@ -488,11 +733,26 @@ def main() -> None:
                 continue
 
             print(f"\nQueued {video_path} for processing.")
-            try:
-                if args.explain:
-                    process_video_with_google(video_path, args.prompt, args.model)
-            finally:
+            if not args.explain:
                 video_queue.task_done()
+                continue
+
+            if executor is None:
+                executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=MAX_GEMINI_THREADS,
+                    thread_name_prefix="gemini",
+                )
+
+            while len(pending_results) >= MAX_GEMINI_THREADS:
+                _wait_for_pending(concurrent.futures.FIRST_COMPLETED)
+
+            future = executor.submit(
+                process_video_with_google,
+                video_path,
+                args.prompt,
+                args.model,
+            )
+            pending_results.append((future, video_path))
     except KeyboardInterrupt:
         print("\nKeyboard interrupt received; stopping capture.")
     finally:
@@ -500,18 +760,45 @@ def main() -> None:
         worker.join()
 
         # Flush any remaining videos in the queue before exiting.
-        while True:
-            try:
-                video_path = video_queue.get_nowait()
-            except Empty:
-                break
+        if args.explain:
+            while True:
+                _wait_for_pending(concurrent.futures.FIRST_COMPLETED, timeout=0.0)
+                try:
+                    video_path = video_queue.get_nowait()
+                except Empty:
+                    break
 
-            print(f"\nProcessing remaining video {video_path} before exit.")
-            try:
-                if args.explain:
-                    process_video_with_google(video_path, args.prompt, args.model)
-            finally:
+                print(f"\nProcessing remaining video {video_path} before exit.")
+                if executor is None:
+                    executor = concurrent.futures.ThreadPoolExecutor(
+                        max_workers=MAX_GEMINI_THREADS,
+                        thread_name_prefix="gemini",
+                    )
+
+                while len(pending_results) >= MAX_GEMINI_THREADS:
+                    _wait_for_pending(concurrent.futures.FIRST_COMPLETED)
+
+                future = executor.submit(
+                    process_video_with_google,
+                    video_path,
+                    args.prompt,
+                    args.model,
+                )
+                pending_results.append((future, video_path))
+
+            _wait_for_pending(concurrent.futures.ALL_COMPLETED)
+        else:
+            while True:
+                try:
+                    video_path = video_queue.get_nowait()
+                except Empty:
+                    break
+
+                print(f"\nProcessing remaining video {video_path} before exit.")
                 video_queue.task_done()
+
+        if executor is not None:
+            executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":
